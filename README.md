@@ -10,6 +10,8 @@ docker compose up -d
 docker compose exec server npm run issue-token -- my-tenant
 ```
 
+This command creates a **new** tenant and prints its API token once. It deliberately refuses to change an existing tenant’s token because the server’s `mcp_app` database role has no UPDATE permission on tenant credentials. Rotate an existing token only through a separately controlled database-administrator procedure; do not grant the runtime application role permission to update tenant credentials.
+
 Point any MCP client at `http://localhost:3000/mcp` with that token, and you have a working, authenticated, tenant-isolated MCP server.
 
 ## Why this exists
