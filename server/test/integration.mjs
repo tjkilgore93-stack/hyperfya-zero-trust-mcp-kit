@@ -70,6 +70,37 @@ const tokenA = "hyf_" + "a".repeat(48);
 const tokenB = "hyf_" + "b".repeat(48);
 await appPool.query(`INSERT INTO tenants (name, api_token_hash) VALUES ('alpha', $1), ('beta', $2)`, [sha(tokenA), sha(tokenB)]);
 
+// 3a. Duplicate tenant issuance must not replace an existing token hash.
+const originalAlphaHash = sha(tokenA);
+const replacementAlphaHash = sha("hyf_" + "c".repeat(48));
+const duplicateIssue = await appPool.query(
+  `INSERT INTO tenants (name, api_token_hash)
+   VALUES ($1, $2)
+   ON CONFLICT (name) DO NOTHING
+   RETURNING id`,
+  ["alpha", replacementAlphaHash],
+);
+const storedAlpha = await appPool.query(
+  "SELECT api_token_hash FROM tenants WHERE name = $1",
+  ["alpha"],
+);
+check(
+  "duplicate tenant issuance preserves existing token",
+  duplicateIssue.rows.length === 0 && storedAlpha.rows[0]?.api_token_hash === originalAlphaHash,
+);
+
+// 3b. The runtime role must not be able to update tenant credentials.
+let tenantTokenUpdateDenied = false;
+try {
+  await appPool.query(
+    "UPDATE tenants SET api_token_hash = $1 WHERE name = $2",
+    [replacementAlphaHash, "alpha"],
+  );
+} catch (error) {
+  tenantTokenUpdateDenied = error?.code === "42501";
+}
+check("runtime role cannot update tenant token hashes", tenantTokenUpdateDenied);
+
 // 4. initialize with a real token
 const init = await mcp(tokenA, "initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } });
 check("initialize with valid token", init.status === 200 && init.body?.result?.serverInfo?.name === "hyperfya-zero-trust-mcp", JSON.stringify(init.body).slice(0, 120));
