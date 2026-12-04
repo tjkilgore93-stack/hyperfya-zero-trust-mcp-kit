@@ -10,6 +10,8 @@ docker compose up -d
 docker compose exec server npm run issue-token -- my-tenant
 ```
 
+This command creates a **new** tenant and prints its API token once. It deliberately refuses to change an existing tenant’s token because the server’s `mcp_app` database role has no UPDATE permission on tenant credentials. Rotate an existing token only through a separately controlled database-administrator procedure; do not grant the runtime application role permission to update tenant credentials.
+
 Point any MCP client at `http://localhost:3000/mcp` with that token, and you have a working, authenticated, tenant-isolated MCP server.
 
 ## Why this exists
@@ -110,10 +112,10 @@ The integration suite boots a real Postgres, applies the schema, and attacks the
 ```bash
 cd server
 npm test                # unit: auth, token hashing
-npm run test:integration # 10 checks against a real Postgres
+npm run test:integration # 12 checks against a real Postgres
 ```
 
-Verified guarantees include: no token → 401, bogus token → 401, tenant B sees zero of tenant A's rows, tenant B cannot read or delete A's rows by id, and queries without tenant context fail closed. CI runs both suites on every push.
+Verified guarantees include: no token → 401, bogus token → 401, duplicate tenant issuance preserves the existing token hash, the runtime role cannot update tenant credentials, tenant B sees zero of tenant A's rows, tenant B cannot read or delete A's rows by id, and queries without tenant context fail closed. CI runs both suites on every push.
 
 ## Paid tier
 
