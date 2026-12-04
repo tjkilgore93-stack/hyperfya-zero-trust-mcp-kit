@@ -5,7 +5,8 @@ set -euo pipefail
 : "${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set}"
 
 # Application role: limited to what the schema grants. Not a superuser.
-psql -v ON_ERROR_STOP=1 --set=app_db_password="$APP_DB_PASSWORD" --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<'EOSQL'
+psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<'EOSQL'
+\getenv app_db_password APP_DB_PASSWORD
 CREATE ROLE mcp_app LOGIN PASSWORD :'app_db_password';
 EOSQL
 
