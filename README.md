@@ -14,6 +14,10 @@ This command creates a **new** tenant and prints its API token once. It delibera
 
 Point any MCP client at `http://localhost:3000/mcp` with that token, and you have a working, authenticated, tenant-isolated MCP server.
 
+## Database bootstrap and credential handling
+
+On first database initialization, `db/init.sh` requires `APP_DB_PASSWORD` to be present in the container environment. It reads that value into `psql` with `\\getenv` and uses psql's quoted SQL-literal substitution when creating the limited `mcp_app` role. Keep the bootstrap password in the deployment environment or secret store; do not hard-code it in the SQL file or commit it to the repository. The runtime `mcp_app` role remains separate from the database-administrator path used for tenant credential rotation.
+
 ## Why this exists
 
 Most MCP servers that people attach to AI clients are effectively wide open:
