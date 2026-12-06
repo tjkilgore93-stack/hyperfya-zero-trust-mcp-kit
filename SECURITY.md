@@ -1,34 +1,49 @@
 # Security model and production-readiness notes
 
-## Current tenant-isolation design
+## Tenant authentication and database enforcement
 
-The example server authenticates a bearer token, looks up its tenant, and passes that tenant ID to server-side tool handlers. The handlers use parameterized SQL inside a transaction. The transaction sets the custom PostgreSQL setting `app.tenant_id`, and row-level security policies compare each row's `tenant_id` against that setting.
+The MCP server authenticates a bearer token and resolves its tenant UUID. For each tenant-scoped transaction, the server computes HMAC-SHA256 over that UUID using `TENANT_CONTEXT_HMAC_KEY`, then sets the resulting signature in the transaction-local PostgreSQL setting `app.tenant_sig`.
 
-This is useful defense in depth for the intended application query path. It is not a complete database-enforced tenant identity boundary.
+The database stores the 32-byte verification key in `private.tenant_context_secret`. The `mcp_app` role has no SELECT, INSERT, UPDATE, or DELETE privileges on that table. RLS policies call `private.tenant_context_is_valid`, a fixed-search-path `SECURITY DEFINER` function owned by the database bootstrap administrator. The function verifies the signature for each row's tenant UUID. A signature for tenant A cannot authorize tenant B's rows.
 
-## Known limitation: mutable tenant context
+The runtime role can set custom GUC values, but it cannot read the verification key or forge an HMAC for another tenant. The application binds tenant IDs from authenticated server-side state; model-controlled tool arguments never supply tenant identity.
 
-The application connects to PostgreSQL using one shared role, `mcp_app`. PostgreSQL custom settings such as `app.tenant_id` can be changed by a session using that role. Consequently, SQL executed as `mcp_app` can set a different tenant ID before querying an RLS-protected table.
+## Residual trust boundary
 
-This means the current RLS design does **not** protect tenant data if an attacker obtains arbitrary SQL execution under the shared runtime role, if a SQL injection is introduced, or if the runtime database credentials are compromised. The fact that the normal MCP tools do not accept a tenant ID does not remove this database-level limitation.
+The application process must possess `TENANT_CONTEXT_HMAC_KEY` to sign authenticated tenant IDs. This design is intended to resist arbitrary SQL execution as the restricted `mcp_app` role, including attempts to change the tenant-context setting. It does **not** protect against:
 
-## Required work before sensitive production use
+- compromise of the application process or its environment/secrets;
+- theft or disclosure of `TENANT_CONTEXT_HMAC_KEY`;
+- compromise of the database administrator or host;
+- application logic that authenticates the wrong tenant before signing;
+- other tables or policies that are created without the signed-tenant predicate.
 
-Do not describe the current implementation as providing isolation against arbitrary SQL execution. Before using it as a production multi-tenant security boundary, redesign tenant identity so that the database can authenticate the tenant context independently of a caller-writable custom setting.
+Keep the HMAC key in a secret manager for production. Do not log it, commit it, expose it to MCP clients, or pass it as a tool argument. Use a coordinated rotation procedure that updates the database verifier key and application secret together. A mismatch should fail closed and interrupt tenant-scoped access.
 
-Evaluate and threat-model options such as tenant-specific database principals or a carefully designed database-side verification mechanism for signed tenant assertions. Any chosen design must account for connection pooling, role switching, secret storage, function ownership and execution privileges, migrations, operational rotation, and tests attempting to impersonate another tenant. Do not assume that simply revoking access to `set_config` or hiding the tenant ID from tool arguments solves the problem.
+## Database function controls
 
-## Existing controls worth retaining
+- The private schema is not writable by `PUBLIC`.
+- The verification function has a fixed `search_path` and schema-qualifies pgcrypto's `hmac` function.
+- PUBLIC execution is revoked; only `mcp_app` is granted function execution.
+- The private key table is not readable or writable by `mcp_app`.
+- Keep the function owner and database administrator credentials separate from the runtime role.
+- Do not grant `mcp_app` membership in privileged roles or ownership of protected tables/functions.
 
-- Hash bearer tokens before storing them.
-- Generate high-entropy tokens and display them only at issuance.
-- Derive tenant identity from successful authentication, never from model-controlled tool arguments.
-- Use parameterized SQL.
-- Keep the runtime database role separate from the administrator role.
-- Keep runtime grants minimal; do not grant it permission to rotate tenant credentials.
-- Use transaction-local tenant context to prevent context leaking across pooled transactions.
-- Add adversarial database tests for every tenant-isolation change.
+## Deployment and migration
+
+For a fresh database, `db/init.sh` creates the runtime role and invokes `db/apply-schema.sh`. Existing persistent databases do not rerun container initialization automatically; apply the schema explicitly with `docker compose exec postgres bash /docker-entrypoint-initdb.d/apply-schema.sh` after setting the intended key. Back up before schema changes. The apply script does not overwrite an existing verifier key; rotate the database and application key together.
+
+## Required security tests
+
+Keep adversarial tests that verify:
+- the runtime role cannot read the verifier key;
+- a valid tenant A signature cannot read tenant B rows even when the runtime role changes the GUC;
+- a forged signature returns no rows;
+- missing context returns no rows;
+- tenant B cannot read, update, or delete tenant A's rows;
+- inserts with a mismatched tenant ID fail RLS WITH CHECK;
+- connection-pool transactions do not retain a previous tenant's signature.
 
 ## Reporting
 
-If you find a security issue, do not include live credentials or customer data in a public issue. Contact the repository maintainer privately with a minimal reproduction and impact description.
+Do not include live credentials or customer data in a public issue. Contact the repository maintainer privately with a minimal reproduction and impact description.
