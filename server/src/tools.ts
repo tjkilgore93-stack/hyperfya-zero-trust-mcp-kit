@@ -3,17 +3,16 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { withTenant } from "./db.js";
 
 /**
- * Register tenant-scoped tools. The tenant id is bound when the per-request
- * server is created (see index.ts) and closed over here — tools never see or
- * accept a tenant id as a parameter, so a model cannot be talked into
- * requesting another tenant's rows. Every query runs inside withTenant(),
- * the only place RLS context is set.
+ * Register tenant-scoped tools. The tenant ID is bound from successful
+ * bearer-token authentication and is never accepted as tool input.
+ * PostgreSQL independently verifies the transaction-local HMAC assertion
+ * against a key unavailable to the shared runtime database role.
  */
 export function registerTools(server: McpServer, tenantId: string): void {
   server.registerTool(
     "notes_list",
     {
-      description: "List this tenant's notes. Only rows this tenant owns are ever returned.",
+      description: "List this tenant's notes. Only rows this tenant owns are returned.",
       inputSchema: {
         limit: z.number().int().min(1).max(100).default(50).describe("Max notes to return"),
       },
@@ -44,8 +43,8 @@ export function registerTools(server: McpServer, tenantId: string): void {
       const rows = await withTenant(tenantId, async (client) =>
         (
           await client.query(
-            "INSERT INTO notes (tenant_id, title, body) VALUES (current_setting('app.tenant_id')::uuid, $1, $2) RETURNING id, title, created_at",
-            [title, body],
+            "INSERT INTO notes (tenant_id, title, body) VALUES ($1, $2, $3) RETURNING id, title, created_at",
+            [tenantId, title, body],
           )
         ).rows,
       );

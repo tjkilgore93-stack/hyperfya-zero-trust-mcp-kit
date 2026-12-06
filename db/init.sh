@@ -4,10 +4,10 @@ set -euo pipefail
 
 : "${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set}"
 
-# Application role: limited to what the schema grants. Not a superuser.
+# Application role: limited to the grants in schema.sql. Not a superuser.
 psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<'EOSQL'
 \getenv app_db_password APP_DB_PASSWORD
 CREATE ROLE mcp_app LOGIN PASSWORD :'app_db_password';
 EOSQL
 
-psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" -f /docker-entrypoint-initdb.d/schema.sql
+bash /docker-entrypoint-initdb.d/apply-schema.sh

@@ -8,9 +8,14 @@ function required(name: string): string {
   return value;
 }
 
+const tenantContextHmacKey = required("TENANT_CONTEXT_HMAC_KEY");
+if (!/^[0-9a-fA-F]{64}$/.test(tenantContextHmacKey)) {
+  throw new Error("TENANT_CONTEXT_HMAC_KEY must be exactly 64 hexadecimal characters (32 bytes)");
+}
+
 export const config = {
   port: Number(process.env.PORT ?? 3000),
   databaseUrl: required("DATABASE_URL"),
-  // Auth tokens are compared as SHA-256 hashes; see auth.ts.
+  tenantContextHmacKey,
   tokenPrefix: "hyf_",
 };
