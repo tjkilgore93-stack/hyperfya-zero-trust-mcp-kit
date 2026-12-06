@@ -1,7 +1,8 @@
 import pg from "pg";
+import { config } from "./config.js";
 
 const pool = new pg.Pool({
-  connectionString: process.env.DATABASE_URL,
+  connectionString: config.databaseUrl,
   max: 10,
 });
 
@@ -10,13 +11,15 @@ export async function closePool(): Promise<void> {
 }
 
 /**
- * Run queries as a tenant inside a transaction with RLS scoping.
+ * Run queries as a tenant inside a transaction with transaction-local RLS
+ * context. The tenant ID must come only from successful bearer-token
+ * authentication; never accept it from MCP tool arguments or model input.
  *
- * Postgres row-level security is enforced by the database, not by this
- * code: every statement in `fn` runs with `app.tenant_id` set to the
- * authenticated tenant, and every policy on every table compares against
- * it. If a policy is missing, `current_setting` throws and the
- * transaction fails closed.
+ * Security boundary: app.tenant_id is a custom PostgreSQL setting. A role
+ * with direct SQL access as mcp_app can set that setting itself, so this
+ * pattern is defense in depth for the controlled, parameterized application
+ * query path—not protection against arbitrary SQL execution or compromised
+ * mcp_app credentials. See SECURITY.md before production use.
  */
 export async function withTenant<T>(
   tenantId: string,
