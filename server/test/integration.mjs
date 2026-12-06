@@ -2,6 +2,7 @@ import EmbeddedPostgres from "embedded-postgres";
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import pg from "pg";
+import { createHash } from "node:crypto";
 
 const DB_PASS = "apppass";
 const results = [];
@@ -29,6 +30,15 @@ await mcpSuper.query(`CREATE ROLE mcp_app LOGIN PASSWORD '${DB_PASS}'`);
 const schema = readFileSync(new URL("../../db/schema.sql", import.meta.url), "utf8");
 await mcpSuper.query(schema);
 console.log("schema applied");
+
+// Seed tenant credentials as the administrator, never as the runtime role.
+const sha = (t) => createHash("sha256").update(t, "utf8").digest("hex");
+const tokenA = "hyf_" + "a".repeat(48);
+const tokenB = "hyf_" + "b".repeat(48);
+await mcpSuper.query(
+  "INSERT INTO tenants (name, api_token_hash) VALUES ($1, $2), ($3, $4)",
+  ["alpha", sha(tokenA), "beta", sha(tokenB)],
+);
 await mcpSuper.end();
 
 // Boot the built server as mcp_app.
@@ -39,8 +49,6 @@ const server = spawn(process.execPath, ["dist/index.js"], {
 });
 server.stderr.on("data", (d) => process.stderr.write(d));
 await new Promise((r) => server.stdout.on("data", (d) => /listening/.test(d) && r()) || r());
-
-// Wait for listening log line
 await new Promise((r) => setTimeout(r, 500));
 
 const BASE = "http://localhost:3100/mcp";
@@ -62,13 +70,16 @@ check("no token rejected", (await mcp(null, "initialize", { protocolVersion: "20
 // 2. Bogus token -> 401
 check("bogus token rejected", (await mcp("hyf_deadbeef", "initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } })).status === 401);
 
-// 3. Issue tokens for two tenants (same SQL the issue-token script runs)
-const { createHash } = await import("node:crypto");
-const sha = (t) => createHash("sha256").update(t, "utf8").digest("hex");
 const appPool = new pg.Pool({ connectionString: `postgres://mcp_app:${DB_PASS}@localhost:5433/mcp` });
-const tokenA = "hyf_" + "a".repeat(48);
-const tokenB = "hyf_" + "b".repeat(48);
-await appPool.query(`INSERT INTO tenants (name, api_token_hash) VALUES ('alpha', $1), ('beta', $2)`, [sha(tokenA), sha(tokenB)]);
+
+// 3. Runtime role cannot provision or rotate tenant credentials.
+let provisioningDenied = false;
+try {
+  await appPool.query("INSERT INTO tenants (name, api_token_hash) VALUES ($1, $2)", ["rogue", sha("rogue-token")]);
+} catch {
+  provisioningDenied = true;
+}
+check("runtime role cannot provision tenants", provisioningDenied);
 
 // 4. initialize with a real token
 const init = await mcp(tokenA, "initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } });
