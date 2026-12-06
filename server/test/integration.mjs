@@ -39,11 +39,8 @@ try {
   mcpSuper = new pg.Pool({
     connectionString: "postgres://postgres:postgres@localhost:5433/mcp",
   });
-  await mcpSuper.query("CREATE ROLE mcp_app LOGIN PASSWORD $1", [DB_PASS]).catch(async (error) => {
-    // CREATE ROLE does not support bind parameters; this test password is a fixed safe literal.
-    if (error.code !== "42601") throw error;
-    await mcpSuper.query("CREATE ROLE mcp_app LOGIN PASSWORD 'apppass'");
-  });
+  // This integration-only password is a fixed test literal.
+  await mcpSuper.query("CREATE ROLE mcp_app LOGIN PASSWORD 'apppass'");
   const schema = readFileSync(new URL("../../db/schema.sql", import.meta.url), "utf8");
   await mcpSuper.query(schema);
   await mcpSuper.query(
@@ -200,6 +197,23 @@ try {
   const listA = await mcp(tokenA, "tools/call", { name: "notes_list", arguments: {} }, 3);
   const rowsA = JSON.parse(listA.body.result.content[0].text);
   check("tenant A lists own note", rowsA.length === 1 && rowsA[0].title === "alpha secret");
+
+  // RLS WITH CHECK must reject moving an A-owned row into tenant B.
+  const updateAttempt = await appPool.connect();
+  let tenantMoveDenied = false;
+  try {
+    await updateAttempt.query("BEGIN");
+    await updateAttempt.query("SELECT set_config('app.tenant_sig', $1, true)", [signTenant(tenantAId)]);
+    try {
+      await updateAttempt.query("UPDATE notes SET tenant_id = $1 WHERE id = $2", [tenantBId, noteId]);
+    } catch (error) {
+      tenantMoveDenied = error?.code === "42501";
+    }
+    await updateAttempt.query("ROLLBACK");
+  } finally {
+    updateAttempt.release();
+  }
+  check("RLS WITH CHECK rejects moving A's note to tenant B", tenantMoveDenied);
 
   const listB = await mcp(tokenB, "tools/call", { name: "notes_list", arguments: {} }, 4);
   const rowsB = JSON.parse(listB.body.result.content[0].text);
