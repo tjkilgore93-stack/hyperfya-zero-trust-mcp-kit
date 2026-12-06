@@ -44,12 +44,15 @@ SECURITY DEFINER
 SET search_path = pg_catalog, private
 AS $function$
   SELECT COALESCE(
-    p_signature ~ '^[0-9a-f]{64}$'
-    AND public.hmac(
-      pg_catalog.convert_to(p_tenant_id::text, 'UTF8'),
-      secret,
-      'sha256'
-    ) = pg_catalog.decode(p_signature, 'hex'),
+    CASE
+      WHEN p_signature ~ '^[0-9a-f]{64}$' THEN
+        public.hmac(
+          pg_catalog.convert_to(p_tenant_id::text, 'UTF8'),
+          secret,
+          'sha256'
+        ) = pg_catalog.decode(p_signature, 'hex')
+      ELSE FALSE
+    END,
     FALSE
   )
   FROM private.tenant_context_secret
