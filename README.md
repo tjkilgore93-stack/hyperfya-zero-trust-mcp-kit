@@ -1,6 +1,8 @@
 # Secure MCP server starter: bearer auth + Postgres RLS + Docker
 
-A starter kit for running MCP (Model Context Protocol) servers that hold data for more than one user. Every request is authenticated with a bearer token, and every query is scoped by Postgres row-level security — so one tenant can never read another tenant's rows, no matter what the model is talked into.
+A starter kit for running an MCP (Model Context Protocol) server with bearer-token authentication and PostgreSQL row-level security (RLS). The example binds tenant context from the authenticated token in trusted server code and scopes the example queries to that tenant.
+
+**Security scope:** this starter uses one shared PostgreSQL runtime role and a transaction-local custom setting (`app.tenant_id`). That setting is writable by the runtime role. RLS therefore provides defense in depth for the intended parameterized application query path, but it is **not** a security boundary against arbitrary SQL execution as `mcp_app`, SQL injection, or compromised database credentials. Review [SECURITY.md](SECURITY.md) before using this starter with sensitive or production data.
 
 ```bash
 git clone https://github.com/tjkilgore93-stack/hyperfya-zero-trust-mcp-kit.git
@@ -12,7 +14,7 @@ docker compose exec server npm run issue-token -- my-tenant
 
 This command creates a **new** tenant and prints its API token once. It deliberately refuses to change an existing tenant’s token because the server’s `mcp_app` database role has no UPDATE permission on tenant credentials. Rotate an existing token only through a separately controlled database-administrator procedure; do not grant the runtime application role permission to update tenant credentials.
 
-Point any MCP client at `http://localhost:3000/mcp` with that token, and you have a working, authenticated, tenant-isolated MCP server.
+Point any MCP client at `http://localhost:3000/mcp` with that token. The included example tools demonstrate authenticated, tenant-scoped access for the intended application query path.
 
 ## Database bootstrap and credential handling
 
@@ -20,21 +22,23 @@ On first database initialization, `db/init.sh` requires `APP_DB_PASSWORD` to be 
 
 ## Why this exists
 
-Most MCP servers that people attach to AI clients are effectively wide open:
+Many MCP examples connect an agent to a database without a clear tenant boundary. This kit demonstrates several useful controls:
 
-- one shared database user, one shared set of rows
-- API keys sitting in environment variables
-- access control that depends on the model behaving itself
+- bearer tokens are hashed before storage
+- tenant IDs are derived from successful authentication, not accepted as tool arguments
+- application queries use parameterized SQL
+- example notes queries run inside a transaction with RLS context
+- the runtime role has limited grants and cannot update tenant credential hashes
 
-If you point an agent at a database-backed MCP server with multiple users, you are one prompt away from showing someone else's data. This kit replaces all of that with boring, correct defaults:
+These controls reduce accidental cross-tenant access in the intended code path. They do not make arbitrary SQL execution safe; see [SECURITY.md](SECURITY.md).
 
-| Layer | Guarantee |
-|---|---|
-| Bearer auth | Tokens are SHA-256 hashed in the database. A leaked DB dump leaks no usable credentials. |
-| Postgres RLS | Every query runs with `app.tenant_id` set, and every table policy compares against it. Isolation is enforced by the database, not by prompt engineering. |
-| Fail-closed | `current_setting('app.tenant_id')` throws when unset, so a query outside the tenant-scoped path fails instead of leaking. |
-| Minimal role | The app connects as `mcp_app` — grants on exactly two tables, no superuser, no `UPDATE`/`DELETE` on auth data. |
-| Tenant binding | The tenant id is bound server-side into the request. Tools cannot accept a tenant id as an argument, so the model cannot request another tenant's rows. |
+| Layer | What it provides | Important limit |
+|---|---|---|
+| Bearer auth | SHA-256 token hashes are stored in the database. | Token generation, delivery, and rotation still require secure operational handling. |
+| Postgres RLS | Policies scope rows using transaction-local `app.tenant_id`. | The shared `mcp_app` role can set this custom setting; RLS does not contain arbitrary SQL executed as that role. |
+| Fail-closed | A query without tenant context fails instead of returning unscoped rows. | A caller with SQL access as `mcp_app` can set its own tenant context. |
+| Minimal role | The app is not a superuser and cannot update or delete tenant credential records. | It still has direct SQL access under one shared role. |
+| Tenant binding | The server derives tenant ID from the authenticated token; tools do not accept tenant IDs. | This protects the intended tool path, not a compromised process or arbitrary SQL execution. |
 
 ## Architecture
 
@@ -51,13 +55,13 @@ If you point an agent at a database-backed MCP server with multiple users, you a
     ├── src/
     │   ├── index.ts        # HTTP endpoint, bearer auth, per-request server
     │   ├── auth.ts         # token hashing + lookup
-    │   ├── db.ts           # withTenant(): the only place RLS context is set
+    │   ├── db.ts           # withTenant(): transaction-local RLS context
     │   ├── tools.ts        # example tenant-scoped tools
     │   └── scripts/issue-token.ts
     └── test/               # unit tests + full integration suite
 ```
 
-The `notes` table and its four tools are examples. Replace them with your own tables and copy the pattern: a `tenant_id` column, the same RLS policy, and queries that only ever run inside `withTenant()`.
+The `notes` table and its four tools are examples. Replace them with your own tables and copy the pattern only after reviewing the trust-boundary limitations: a `tenant_id` column, an RLS policy, and parameterized queries inside `withTenant()` are not sufficient protection against arbitrary SQL running under the shared application role.
 
 ## Adding your own table
 
@@ -80,7 +84,7 @@ CREATE POLICY tenant_isolation ON documents
   WITH CHECK (tenant_id = current_setting('app.tenant_id')::uuid);
 ```
 
-Then register a tool in `server/src/tools.ts` that queries it inside `withTenant(tenantId, ...)`. That's the whole pattern.
+Then register a tool in `server/src/tools.ts` that queries it inside `withTenant(tenantId, ...)`. Do not expose tenant IDs as model-controlled tool arguments.
 
 ## Connecting a client
 
@@ -111,15 +115,15 @@ curl http://localhost:3000/mcp \
 
 ## Tests
 
-The integration suite boots a real Postgres, applies the schema, and attacks the running server:
+The integration suite boots a real Postgres, applies the schema, and exercises the running server:
 
 ```bash
 cd server
-npm test                # unit: auth, token hashing
-npm run test:integration # 12 checks against a real Postgres
+npm test                 # unit: auth, token hashing
+npm run test:integration # integration checks against real Postgres
 ```
 
-Verified guarantees include: no token → 401, bogus token → 401, duplicate tenant issuance preserves the existing token hash, the runtime role cannot update tenant credentials, tenant B sees zero of tenant A's rows, tenant B cannot read or delete A's rows by id, and queries without tenant context fail closed. CI runs both suites on every push.
+The current checks cover missing and invalid tokens, duplicate tenant issuance, runtime credential-update denial, normal tenant-scoped reads, cross-tenant access through the example tools, and missing tenant context. Passing these tests does not establish resistance to arbitrary SQL execution or replace a production security review.
 
 ## Paid tier
 
