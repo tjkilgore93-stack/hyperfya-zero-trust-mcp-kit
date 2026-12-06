@@ -1,34 +1,36 @@
 # Secure MCP server starter: bearer auth + Postgres RLS + Docker
 
-A starter kit for running MCP (Model Context Protocol) servers that hold data for more than one user. Every request is authenticated with a bearer token, and every query is scoped by Postgres row-level security — so one tenant can never read another tenant's rows, no matter what the model is talked into.
+A starter kit for running MCP (Model Context Protocol) servers that hold data for more than one user. Every request is authenticated with a bearer token, and every tenant-owned data query is scoped by PostgreSQL row-level security.
 
 ```bash
 git clone https://github.com/tjkilgore93-stack/hyperfya-zero-trust-mcp-kit.git
 cd hyperfya-zero-trust-mcp-kit
-cp .env.example .env   # change the passwords
+cp .env.example .env   # change every password before running
 docker compose up -d
-docker compose exec server npm run issue-token -- my-tenant
 ```
 
-Point any MCP client at `http://localhost:3000/mcp` with that token, and you have a working, authenticated, tenant-isolated MCP server.
+Issue a tenant token with a separate administrator credential. Run the command from your host shell, substituting the values from your local .env file:
+
+```bash
+docker compose exec -e ADMIN_DATABASE_URL="postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-mcp}" server npm run issue-token -- my-tenant
+```
+
+Do not add ADMIN_DATABASE_URL to the server service's normal environment. It is passed only to this one-off administrative command. Store the printed token securely; it is shown only once.
+
+Point an MCP client at `https://YOUR_HOST/mcp` with that token. Terminate TLS at a trusted reverse proxy or managed ingress; do not expose the plain HTTP container port directly to the public internet.
 
 ## Why this exists
 
-Most MCP servers that people attach to AI clients are effectively wide open:
+A database-backed MCP server needs authorization that does not depend on the model behaving correctly. This kit uses bearer authentication and database-enforced tenant isolation.
 
-- one shared database user, one shared set of rows
-- API keys sitting in environment variables
-- access control that depends on the model behaving itself
-
-If you point an agent at a database-backed MCP server with multiple users, you are one prompt away from showing someone else's data. This kit replaces all of that with boring, correct defaults:
-
-| Layer | Guarantee |
+| Layer | Design |
 |---|---|
-| Bearer auth | Tokens are SHA-256 hashed in the database. A leaked DB dump leaks no usable credentials. |
-| Postgres RLS | Every query runs with `app.tenant_id` set, and every table policy compares against it. Isolation is enforced by the database, not by prompt engineering. |
-| Fail-closed | `current_setting('app.tenant_id')` throws when unset, so a query outside the tenant-scoped path fails instead of leaking. |
-| Minimal role | The app connects as `mcp_app` — grants on exactly two tables, no superuser, no `UPDATE`/`DELETE` on auth data. |
-| Tenant binding | The tenant id is bound server-side into the request. Tools cannot accept a tenant id as an argument, so the model cannot request another tenant's rows. |
+| Bearer auth | Random tokens are SHA-256 hashed before storage. |
+| PostgreSQL RLS | Tenant-owned rows are filtered by a transaction-local tenant context. |
+| Fail-closed | Queries against protected tables without tenant context fail. |
+| Minimal runtime role | `mcp_app` can read token hashes and operate on RLS-protected notes; it cannot create or rotate tenant credentials. |
+| Admin separation | Token issuance uses a separate administrator database URL, never the runtime service credential. |
+| Tenant binding | The tenant ID comes from authentication and is never accepted as a tool argument. |
 
 ## Architecture
 
@@ -37,26 +39,25 @@ If you point an agent at a database-backed MCP server with multiple users, you a
 ## What's inside
 
 ```
-├── docker-compose.yml      # postgres + gateway, wired and healthy
+├── docker-compose.yml
 ├── db/
-│   ├── init.sh             # creates the mcp_app role on first boot
-│   └── schema.sql          # tables, grants, RLS policies
+│   ├── init.sh
+│   └── schema.sql
 └── server/
     ├── src/
-    │   ├── index.ts        # HTTP endpoint, bearer auth, per-request server
-    │   ├── auth.ts         # token hashing + lookup
-    │   ├── db.ts           # withTenant(): the only place RLS context is set
-    │   ├── tools.ts        # example tenant-scoped tools
+    │   ├── index.ts
+    │   ├── auth.ts
+    │   ├── db.ts
+    │   ├── tools.ts
     │   └── scripts/issue-token.ts
-    └── test/               # unit tests + full integration suite
+    └── test/
 ```
 
-The `notes` table and its four tools are examples. Replace them with your own tables and copy the pattern: a `tenant_id` column, the same RLS policy, and queries that only ever run inside `withTenant()`.
+The `notes` table and its four tools are examples. For every new tenant-owned table, add a `tenant_id` column, enable and force RLS, create the isolation policy, and ensure every query runs inside `withTenant()`.
 
 ## Adding your own table
 
 ```sql
--- in db/schema.sql
 CREATE TABLE documents (
   id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   tenant_id  UUID NOT NULL REFERENCES tenants (id) ON DELETE CASCADE,
@@ -65,7 +66,6 @@ CREATE TABLE documents (
 );
 
 GRANT SELECT, INSERT, UPDATE, DELETE ON documents TO mcp_app;
-
 ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
 ALTER TABLE documents FORCE ROW LEVEL SECURITY;
 
@@ -74,50 +74,34 @@ CREATE POLICY tenant_isolation ON documents
   WITH CHECK (tenant_id = current_setting('app.tenant_id')::uuid);
 ```
 
-Then register a tool in `server/src/tools.ts` that queries it inside `withTenant(tenantId, ...)`. That's the whole pattern.
+Register tools in `server/src/tools.ts` and execute their SQL only inside `withTenant(tenantId, ...)`.
 
 ## Connecting a client
 
-Any MCP client that speaks streamable HTTP works. Example for Claude Code or a generic client config:
+Any MCP client that supports Streamable HTTP can connect. Use HTTPS in deployed environments:
 
 ```json
 {
   "mcpServers": {
     "notes": {
       "type": "http",
-      "url": "http://localhost:3000/mcp",
+      "url": "https://YOUR_HOST/mcp",
       "headers": { "Authorization": "Bearer hyf_YOUR_TOKEN" }
     }
   }
 }
 ```
 
-Raw request, for testing:
-
-```bash
-curl http://localhost:3000/mcp \
-  -H "Authorization: Bearer hyf_YOUR_TOKEN" \
-  -H "Content-Type: application/json" \
-  -H "Accept: application/json, text/event-stream" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call",
-       "params":{"name":"notes_create","arguments":{"title":"hello"}}}'
-```
-
 ## Tests
-
-The integration suite boots a real Postgres, applies the schema, and attacks the running server:
 
 ```bash
 cd server
-npm test                # unit: auth, token hashing
-npm run test:integration # 10 checks against a real Postgres
+npm ci
+npm test
+npm run test:integration
 ```
 
-Verified guarantees include: no token → 401, bogus token → 401, tenant B sees zero of tenant A's rows, tenant B cannot read or delete A's rows by id, and queries without tenant context fail closed. CI runs both suites on every push.
-
-## Paid tier
-
-The free core here is complete and MIT-licensed. A paid tier ($49–$149) adds production configs, Nginx/HAProxy setup, and a multi-tenant RLS guide — the parts you'd otherwise figure out the week something breaks.
+The integration suite runs against a real PostgreSQL instance and verifies authentication rejection, administrator-only tenant provisioning, tenant isolation, cross-tenant read/delete denial, and fail-closed behavior. CI runs both suites on pushes to `main` and pull requests.
 
 ## License
 
