@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import pg from "pg";
 import { config } from "./config.js";
 
@@ -11,26 +12,29 @@ export async function closePool(): Promise<void> {
 }
 
 /**
- * Run queries as a tenant inside a transaction with transaction-local RLS
- * context. The tenant ID must come only from successful bearer-token
- * authentication; never accept it from MCP tool arguments or model input.
- *
- * Security boundary: app.tenant_id is a custom PostgreSQL setting. A role
- * with direct SQL access as mcp_app can set that setting itself, so this
- * pattern is defense in depth for the controlled, parameterized application
- * query path—not protection against arbitrary SQL execution or compromised
- * mcp_app credentials. See SECURITY.md before production use.
+ * Run queries with a transaction-local HMAC assertion for the authenticated
+ * tenant. PostgreSQL verifies the assertion against a key stored in a private
+ * schema that the mcp_app role cannot read. The tenant ID is never taken from
+ * model-controlled tool arguments.
  */
 export async function withTenant<T>(
   tenantId: string,
   fn: (client: pg.PoolClient) => Promise<T>,
 ): Promise<T> {
+  const signature = createHmac(
+    "sha256",
+    Buffer.from(config.tenantContextHmacKey, "hex"),
+  )
+    .update(tenantId, "utf8")
+    .digest("hex");
+
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
     try {
-      // true = transaction-scoped; reverts automatically at COMMIT/ROLLBACK.
-      await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
+      // The GUC is writable, but its value is a tenant-bound HMAC that
+      // PostgreSQL verifies using a key unavailable to mcp_app.
+      await client.query("SELECT set_config('app.tenant_sig', $1, true)", [signature]);
       const result = await fn(client);
       await client.query("COMMIT");
       return result;
