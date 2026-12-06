@@ -21,7 +21,7 @@ services:
       PORT: 3000
       DATABASE_URL: postgres://mcp_app:${APP_DB_PASSWORD}@postgres:5432/${POSTGRES_DB:-mcp}
     ports:
-      - "${SERVER_PORT:-3000}:3000"
+      - "127.0.0.1:${SERVER_PORT:-3000}:3000"
     depends_on:
       postgres:
         condition: service_healthy
