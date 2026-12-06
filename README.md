@@ -12,6 +12,9 @@ docker compose up -d
 Issue a tenant token with a separate administrator credential. Run the command from your host shell, substituting the values from your local .env file:
 
 ```bash
+set -a
+. ./.env
+set +a
 docker compose exec -e ADMIN_DATABASE_URL="postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-mcp}" server npm run issue-token -- my-tenant
 ```
 
