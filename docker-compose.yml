@@ -6,6 +6,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: ${POSTGRES_DB:-mcp}
       APP_DB_PASSWORD: ${APP_DB_PASSWORD:?set APP_DB_PASSWORD in .env}
+      TENANT_CONTEXT_HMAC_KEY: ${TENANT_CONTEXT_HMAC_KEY:?set TENANT_CONTEXT_HMAC_KEY in .env}
     volumes:
       - db-data:/var/lib/postgresql/data
       - ./db:/docker-entrypoint-initdb.d
@@ -20,6 +21,7 @@ services:
     environment:
       PORT: 3000
       DATABASE_URL: postgres://mcp_app:${APP_DB_PASSWORD}@postgres:5432/${POSTGRES_DB:-mcp}
+      TENANT_CONTEXT_HMAC_KEY: ${TENANT_CONTEXT_HMAC_KEY:?set TENANT_CONTEXT_HMAC_KEY in .env}
     ports:
       - "${SERVER_PORT:-3000}:3000"
     depends_on:
