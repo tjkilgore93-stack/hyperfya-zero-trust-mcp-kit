@@ -13,8 +13,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20
       - name: Runtime diagnostics
@@ -28,7 +30,23 @@ jobs:
         run: npm ci
       - name: Build and unit tests
         working-directory: server
-        run: npm test
+        shell: bash
+        run: |
+          set -o pipefail
+          npm run build
+          node --test --test-reporter=tap test/auth.test.mjs | tee unit-test-results.tap
       - name: Integration tests (real Postgres + RLS)
         working-directory: server
+        env:
+          HF_TEST_REPORT: integration-results.json
         run: npm run test:integration
+      - name: Upload test evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mcp-test-evidence-${{ github.sha }}
+          path: |
+            server/unit-test-results.tap
+            server/integration-results.json
+          if-no-files-found: warn
+          retention-days: 3
