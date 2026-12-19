@@ -1,6 +1,6 @@
 import EmbeddedPostgres from "embedded-postgres";
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { createHash, createHmac } from "node:crypto";
 import pg from "pg";
 
@@ -225,6 +225,30 @@ try {
   const delB = await mcp(tokenB, "tools/call", { name: "notes_delete", arguments: { id: noteId } }, 6);
   check("tenant B cannot delete A's note", JSON.parse(delB.body.result.content[0].text) === 0);
 
+  // Create a real B-owned row before testing A's ability to see it.
+  const createdB = await mcp(
+    tokenB,
+    "tools/call",
+    { name: "notes_create", arguments: { title: "beta secret", body: "only beta sees this" } },
+    7,
+  );
+  const noteBId = createdB.body?.result?.content
+    ? JSON.parse(createdB.body.result.content[0].text).id
+    : null;
+  check("tenant B creates a distinct note", !!noteBId && noteBId !== noteId);
+
+  const listBWithNote = await mcp(tokenB, "tools/call", { name: "notes_list", arguments: {} }, 8);
+  const rowsBWithNote = JSON.parse(listBWithNote.body.result.content[0].text);
+  check("tenant B lists only its own note", rowsBWithNote.length === 1 && rowsBWithNote[0].id === noteBId);
+
+  const listAWithBoth = await mcp(tokenA, "tools/call", { name: "notes_list", arguments: {} }, 9);
+  const rowsAWithBoth = JSON.parse(listAWithBoth.body.result.content[0].text);
+  check("tenant A lists only its own note when B has data", rowsAWithBoth.length === 1 && rowsAWithBoth[0].id === noteId);
+  const getAFromB = await mcp(tokenA, "tools/call", { name: "notes_get", arguments: { id: noteBId } }, 10);
+  check("tenant A cannot read B's note by id", JSON.parse(getAFromB.body.result.content[0].text) === null);
+  const delAFromB = await mcp(tokenA, "tools/call", { name: "notes_delete", arguments: { id: noteBId } }, 11);
+  check("tenant A cannot delete B's note", JSON.parse(delAFromB.body.result.content[0].text) === 0);
+
   // 4. Adversarial check: mcp_app can set a GUC, but cannot forge another
   // tenant's HMAC. Replaying tenant A's valid signature cannot expose tenant B.
   const attacker = await appPool.connect();
@@ -235,7 +259,15 @@ try {
       "SELECT count(*)::int AS count FROM notes WHERE tenant_id = $1",
       [tenantBId],
     );
-    check("setting GUC to another tenant with A signature exposes zero B rows", crossTenant.rows[0].count === 0);
+    check("A signature exposes zero existing B rows", crossTenant.rows[0].count === 0);
+    const ownA = await attacker.query("SELECT id FROM notes");
+    check("A signature exposes exactly A's note", ownA.rows.length === 1 && ownA.rows[0].id === noteId);
+    await attacker.query("ROLLBACK");
+
+    await attacker.query("BEGIN");
+    await attacker.query("SELECT set_config('app.tenant_sig', $1, true)", [signTenant(tenantBId)]);
+    const ownB = await attacker.query("SELECT id FROM notes");
+    check("B signature exposes exactly B's note", ownB.rows.length === 1 && ownB.rows[0].id === noteBId);
     await attacker.query("ROLLBACK");
 
     await attacker.query("BEGIN");
@@ -256,8 +288,15 @@ try {
   supPool = new pg.Pool({
     connectionString: "postgres://postgres:postgres@localhost:5433/mcp",
   });
-  const count = (await supPool.query("SELECT count(*) FROM notes")).rows[0].count;
-  check("row exists (count via database owner)", Number(count) === 1, `count=${count}`);
+  const ownerRows = (await supPool.query("SELECT id, tenant_id FROM notes")).rows;
+  check("owner confirms both notes survived with original tenants",
+    ownerRows.length === 2 &&
+    ownerRows.some((r) => r.id === noteId && r.tenant_id === tenantAId) &&
+    ownerRows.some((r) => r.id === noteBId && r.tenant_id === tenantBId),
+  );
+} catch (error) {
+  check("integration completes without exception", false);
+  console.error(error);
 } finally {
   if (server && server.exitCode === null) {
     server.kill("SIGTERM");
@@ -273,5 +312,13 @@ try {
 }
 
 const failures = results.filter((result) => !result.ok);
+if (process.env.HF_TEST_REPORT) {
+  writeFileSync(process.env.HF_TEST_REPORT, JSON.stringify({
+    commit: process.env.GITHUB_SHA ?? null,
+    passed: results.length - failures.length,
+    failed: failures.length,
+    checks: results.map(({ name, ok }) => ({ name, ok })),
+  }, null, 2) + "\n");
+}
 console.log(`\n${results.length - failures.length}/${results.length} passed`);
 process.exitCode = failures.length ? 1 : 0;
